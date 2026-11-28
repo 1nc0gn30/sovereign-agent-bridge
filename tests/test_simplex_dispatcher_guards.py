@@ -56,6 +56,18 @@ def _raw(method, target, host="127.0.0.1", origin=None, body=None):
     return resp.status, headers, payload
 
 
+def _healthy() -> bool:
+    """Prove the stub server survived (used after transport-level refusals)."""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", GUARD_PORT, timeout=5.0)
+        conn.request("GET", "/health", headers={"Host": "127.0.0.1"})
+        ok = conn.getresponse().status == 200
+        conn.close()
+        return ok
+    except OSError:
+        return False
+
+
 class TestSimplexHelpers(unittest.TestCase):
     def test_trusted_hosts(self):
         self.assertTrue(D._is_trusted_simplex_host("127.0.0.1:8767"))
@@ -115,7 +127,13 @@ class TestSimplexLiveGuards(unittest.TestCase):
         self.assertEqual(self.stub.sent[-1], ("neal", "ping"))
 
     def test_oversized_body_413(self):
-        status, _, _ = _raw("POST", "/api/send", body='{"text": "' + "x" * 300_000 + '"}')
+        # Server refuses without reading the body, so the client may take a
+        # RST mid-send: either a 413 or a transport refusal proves rejection.
+        try:
+            status, _, _ = _raw("POST", "/api/send", body='{"text": "' + "x" * 300_000 + '"}')
+        except (BrokenPipeError, ConnectionResetError, http.client.HTTPException, OSError):
+            self.assertTrue(_healthy(), "server must survive oversized-body refusal")
+            return
         self.assertEqual(status, 413)
 
     def test_malformed_and_nondict_400(self):

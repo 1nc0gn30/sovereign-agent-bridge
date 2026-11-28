@@ -29,6 +29,87 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Un
 
 logger = logging.getLogger("sovereign_agent_bridge.ui_server")
 
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# Max JSON request body: 1 MiB. Anything larger is a 413, never read fully.
+_MAX_JSON_BODY = 1_048_576
+
+
+class _BadInput(ValueError):
+    """Malformed user input that must surface as HTTP 400 (never 500/409)."""
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _TRUSTED_HOSTS
+
+
+def _is_local_origin(origin) -> bool:
+    """Browser Origin check. No Origin header = non-browser client (allowed).
+    Otherwise only local pages may drive this API (CSRF protection)."""
+    if not origin:
+        return True
+    try:
+        u = urllib.parse.urlparse(origin)
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (u.hostname or "") in _TRUSTED_HOSTS
+
+
+def _cors_origin(handler) -> str:
+    origin = handler.headers.get("Origin")
+    return origin if origin and _is_local_origin(origin) else "http://127.0.0.1"
+
+
+def _num(value: Any, cast, default: Any, name: str) -> Any:
+    """Coerce a JSON scalar with a 400-class error on garbage."""
+    if value is None:
+        return default
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        raise _BadInput(f"field '{name}' must be numeric")
+
+
+def _parse_limit(params: Dict[str, List[str]], default: int = 50, maximum: int = 200) -> int:
+    raw = params.get("limit", [default])[0]
+    try:
+        return max(1, min(maximum, int(raw)))
+    except (TypeError, ValueError):
+        raise _BadInput("query param 'limit' must be an integer")
+
+
+def _read_json_body(handler) -> Dict[str, Any]:
+    """Read + parse a JSON POST body with a hard size cap. Raises _BadInput."""
+    try:
+        length = int(handler.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        length = 0
+    if length < 0:
+        length = 0
+    if length > _MAX_JSON_BODY:
+        raise _BadInput("Request body too large (max 1 MiB)")
+    try:
+        raw = handler.rfile.read(length).decode("utf-8") if length else "{}"
+        body = json.loads(raw.strip() or "{}")
+    except (UnicodeDecodeError, ValueError):
+        raise _BadInput("Malformed JSON body")
+    if not isinstance(body, dict):
+        raise _BadInput("JSON body must be an object")
+    return body
+
 
 def _safe_rel(raw: str) -> str:
     """Request path -> safe relative path inside a static dir; '' (index) if it
@@ -364,7 +445,7 @@ class InMemoryBridgeState:
 class BridgeRequestHandler(SimpleHTTPRequestHandler):
     """HTTP request handler routing REST API endpoints, SSE streams, and static assets."""
 
-    server_version = "SovereignAgentBridge-UI/0.1.0"
+    server_version = "SovereignBridge"
 
     def __init__(self, *args, **kwargs) -> None:
         # Avoid buffering on stdout/stderr
@@ -374,10 +455,43 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
     def ui_server(self) -> BridgeUIServer:
         return self.server.ui_server  # type: ignore
 
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
     def _set_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        # No X-Frame-Options on purpose: it cannot express an allowlist and
+        # SAMEORIGIN would break the first-party Studio embed on :3000. The
+        # CSP frame-ancestors allowlist below is the enforced policy.
+        # unsafe-inline covers this page's own first-party app logic + init
+        # scripts (audited: no eval, no remote code, scripts same-origin).
+        # Google Fonts allowlisted for the embedded studio typefaces.
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:* https://zoth.nullai.tech; "
+            "base-uri 'self'; "
+            "object-src 'none'",
+        )
 
     def _send_json_response(self, data: Any, status_code: int = 200) -> None:
         try:
@@ -396,17 +510,13 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
         self._send_json_response({"error": message, "status": "error"}, status_code=status_code)
 
     def _parse_json_body(self) -> Dict[str, Any]:
-        content_length = int(self.headers.get("Content-Length", 0))
-        if content_length == 0:
-            return {}
-        raw_data = self.rfile.read(content_length)
-        try:
-            return json.loads(raw_data.decode("utf-8"))
-        except Exception as e:
-            raise ValueError(f"Invalid JSON payload: {e}")
+        # Raises _BadInput (a ValueError): oversize -> 413, malformed -> 400.
+        return _read_json_body(self)
 
     def do_OPTIONS(self) -> None:
         """Handle CORS preflight requests."""
+        if self._deny_non_loopback_host():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._set_cors_headers()
         self.send_header("Content-Length", "0")
@@ -414,6 +524,8 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         """Handle GET requests for static assets, SSE event streams, and REST queries."""
+        if self._deny_non_loopback_host():
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
         query = urllib.parse.parse_qs(parsed_url.query)
@@ -461,7 +573,11 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
 
         # 8. Event history log
         if path == "/api/events/history":
-            limit = int(query.get("limit", [50])[0])
+            try:
+                limit = _parse_limit(query, default=50, maximum=200)
+            except _BadInput as e:
+                self._send_error_json(str(e), status_code=400)
+                return
             self._send_json_response({"events": self.ui_server.broker.get_history(limit)})
             return
 
@@ -501,7 +617,11 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/agents/messages":
             from .agent_introspector import list_bus_messages
-            limit = int(query.get("limit", [40])[0])
+            try:
+                limit = _parse_limit(query, default=40, maximum=200)
+            except _BadInput as e:
+                self._send_error_json(str(e), status_code=400)
+                return
             recipient = query.get("recipient", [None])[0]
             self._send_json_response({"messages": list_bus_messages(limit=limit, recipient=recipient)})
             return
@@ -531,161 +651,179 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Handle POST REST actions."""
+        if self._deny_non_loopback_host():
+            return
+        if not _is_local_origin(self.headers.get("Origin")):
+            body = b'{"error": "cross-origin request blocked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         parsed_url = urllib.parse.urlparse(self.path)
         path = parsed_url.path
 
         try:
             body = self._parse_json_body()
+        except _BadInput as e:
+            self._send_error_json(str(e), status_code=413 if "too large" in str(e) else 400)
+            return
         except ValueError as e:
             self._send_error_json(str(e), status_code=400)
             return
 
-        if path == "/api/send":
-            self._handle_post_send(body)
-        elif path == "/api/broadcast":
-            self._handle_post_broadcast(body)
-        elif path in ("/api/channels/test", "/api/channels/ping"):
-            self._handle_post_channel_test(body)
-        elif path == "/api/claims/acquire":
-            self._handle_post_claim_acquire(body)
-        elif path == "/api/claims/release":
-            self._handle_post_claim_release(body)
-        elif path == "/api/claims/handoff":
-            self._handle_post_claim_handoff(body)
-        elif path in ("/api/consensus/run", "/api/consensus/deliberate"):
-            self._handle_post_consensus_run(body)
-        elif path == "/api/heartbeat/ping":
-            self._handle_post_heartbeat_ping(body)
-        elif path == "/api/heartbeat/arm":
-            self._handle_post_heartbeat_arm(body)
-        elif path in ("/api/resilience/reset", "/api/circuits/reset"):
-            from .fault_tolerance import get_circuit_registry
-            chan = body.get("channel", "")
-            if chan:
-                get_circuit_registry().get_or_create(chan).reset()
-            self._send_json_response({"status": "reset", "channel": chan})
-        elif path in ("/api/envelope/seal", "/api/envelopes/seal"):
-            from .crypto_envelope import EnvelopeSecurityManager
-            em = getattr(self.ui_server, "envelope_mgr", None)
-            if em is None:
-                em = EnvelopeSecurityManager(agent_id=body.get("agent_id", "ui-agent"))
-                self.ui_server.envelope_mgr = em
-            env = em.seal_envelope(
-                recipient_id=body.get("recipient_id", "*"),
-                payload=body.get("payload", ""),
-                shared_secret=body.get("shared_secret"),
-                encrypt=body.get("encrypt", True),
-            )
-            self._send_json_response({"success": True, "envelope": env.to_dict()})
-        elif path in ("/api/envelope/open", "/api/envelopes/open"):
-            from .crypto_envelope import EnvelopeSecurityManager
-            em = getattr(self.ui_server, "envelope_mgr", None)
-            if em is None:
-                em = EnvelopeSecurityManager(agent_id=body.get("agent_id", "ui-agent"))
-                self.ui_server.envelope_mgr = em
-            try:
-                res = em.open_envelope(body.get("envelope"), shared_secret=body.get("shared_secret"))
-                self._send_json_response({"success": True, "opened": res})
-            except Exception as e:
-                self._send_error_json(str(e), status_code=400)
-        elif path in ("/api/federation/route", "/api/federation/broadcast"):
-            from .federation_gateway import FederationGateway
-            gw = getattr(self.ui_server, "federation_gateway", None)
-            if gw is None:
-                gw = FederationGateway(bridge_id="bridge-ui-node")
-                self.ui_server.federation_gateway = gw
-            res = gw.route_outbound(
-                topic=body.get("topic", "*"),
-                payload=body.get("payload", {}),
-                max_hops=body.get("max_hops", body.get("ttl_hops", 3)),
-            )
-            self._send_json_response({"success": True, "result": res})
-        elif path == "/api/federation/peers":
-            from .federation_gateway import FederationGateway
-            gw = getattr(self.ui_server, "federation_gateway", None)
-            if gw is None:
-                gw = FederationGateway(bridge_id="bridge-ui-node")
-                self.ui_server.federation_gateway = gw
-            peer_id = body.get("peer_id") or body.get("bridge_id", "")
-            topics = body.get("topics") or body.get("federated_topics")
-            peer = gw.register_peer(
-                peer_id=peer_id,
-                endpoint_url=body.get("endpoint_url", ""),
-                federated_topics=topics,
-            )
-            self._send_json_response({"success": True, "peer": peer.to_dict()})
-        elif path == "/api/events/publish":
-            event_type = body.get("type", "custom_event")
-            data = body.get("data", {})
-            published = self.ui_server.publish_event(event_type, data)
-            self._send_json_response({"status": "published", "event": published})
-        elif path in ("/api/agents/message", "/api/agents/handoff", "/api/agents/dispatch"):
-            from .agent_introspector import post_bus_message
-            sender = str(body.get("sender") or body.get("from") or "operator").strip()
-            recipient = str(body.get("recipient") or body.get("to") or "all-agents").strip()
-            subject = str(body.get("subject") or body.get("title") or "Cross-Agent Handoff").strip()
-            msg_body = str(body.get("body") or body.get("content") or body.get("message") or "").strip()
-            if not msg_body:
-                self._send_error_json("Message 'body' or 'content' is required", status_code=400)
-                return
-            rec = post_bus_message(
-                sender=sender,
-                recipient=recipient,
-                subject=subject,
-                body=msg_body,
-                channel=str(body.get("channel") or "zoth-bridge-bus"),
-                artifacts=body.get("artifacts") if isinstance(body.get("artifacts"), list) else [],
-                dispatch_muse_exec=bool(body.get("dispatch_muse_exec", False)),
-                workspace=str(body.get("workspace") or os.path.expanduser("~/NullAITech")),
-            )
-            self.ui_server.publish_event("agent_bus_message", rec)
-            self._send_json_response({"status": "ok", "message": rec})
-        elif path == "/api/agents/sync":
-            from .agent_introspector import sync_shared_markdown_bulletin, get_live_agent_mesh_snapshot
-            sync_shared_markdown_bulletin()
-            snap = get_live_agent_mesh_snapshot()
-            self.ui_server.publish_event("agent_mesh_synced", snap["summary"])
-            self._send_json_response({"status": "ok", "snapshot": snap})
-        elif path in ("/api/agents/authorize", "/api/agents/gatekeep"):
-            from .agent_introspector import authorize_tool_execution
-            tool_name = str(body.get("tool_name") or body.get("tool") or "").strip()
-            if not tool_name:
-                self._send_error_json("'tool_name' is required", status_code=400)
-                return
-            res = authorize_tool_execution(
-                tool_name=tool_name,
-                pid=int(body.get("pid") or 0),
-                workspace=str(body.get("workspace") or ""),
-                args_text=str(body.get("args_text") or body.get("args") or ""),
-            )
-            self.ui_server.publish_event(
-                "agent_tool_authorized" if res.get("authorized") else "agent_tool_denied",
-                res,
-            )
-            self._send_json_response(res, status_code=200 if res.get("authorized") else 403)
-        elif path == "/api/agents/release":
-            from .agent_introspector import release_tool_lease
-            lease_id = str(body.get("lease_id") or "").strip()
-            res = release_tool_lease(lease_id=lease_id, exit_code=int(body.get("exit_code") or 0))
-            self.ui_server.publish_event("agent_tool_released", res)
-            self._send_json_response(res)
-        elif path == "/api/agents/policy":
-            from .agent_introspector import set_tool_policy
-            tool_name = str(body.get("tool_name") or body.get("tool") or "").strip()
-            if not tool_name:
-                self._send_error_json("'tool_name' is required", status_code=400)
-                return
-            enabled = body.get("enabled")
-            req_bridge = body.get("require_bridge")
-            updated = set_tool_policy(
-                tool_name=tool_name,
-                enabled=bool(enabled) if enabled is not None else None,
-                require_bridge=bool(req_bridge) if req_bridge is not None else None,
-            )
-            self.ui_server.publish_event("gatekeeper_policy_updated", updated)
-            self._send_json_response({"status": "ok", "policy": updated})
-        else:
-            self._send_error_json(f"Unknown POST endpoint: {path}", status_code=404)
+        try:
+
+            if path == "/api/send":
+                self._handle_post_send(body)
+            elif path == "/api/broadcast":
+                self._handle_post_broadcast(body)
+            elif path in ("/api/channels/test", "/api/channels/ping"):
+                self._handle_post_channel_test(body)
+            elif path == "/api/claims/acquire":
+                self._handle_post_claim_acquire(body)
+            elif path == "/api/claims/release":
+                self._handle_post_claim_release(body)
+            elif path == "/api/claims/handoff":
+                self._handle_post_claim_handoff(body)
+            elif path in ("/api/consensus/run", "/api/consensus/deliberate"):
+                self._handle_post_consensus_run(body)
+            elif path == "/api/heartbeat/ping":
+                self._handle_post_heartbeat_ping(body)
+            elif path == "/api/heartbeat/arm":
+                self._handle_post_heartbeat_arm(body)
+            elif path in ("/api/resilience/reset", "/api/circuits/reset"):
+                from .fault_tolerance import get_circuit_registry
+                chan = body.get("channel", "")
+                if chan:
+                    get_circuit_registry().get_or_create(chan).reset()
+                self._send_json_response({"status": "reset", "channel": chan})
+            elif path in ("/api/envelope/seal", "/api/envelopes/seal"):
+                from .crypto_envelope import EnvelopeSecurityManager
+                em = getattr(self.ui_server, "envelope_mgr", None)
+                if em is None:
+                    em = EnvelopeSecurityManager(agent_id=body.get("agent_id", "ui-agent"))
+                    self.ui_server.envelope_mgr = em
+                env = em.seal_envelope(
+                    recipient_id=body.get("recipient_id", "*"),
+                    payload=body.get("payload", ""),
+                    shared_secret=body.get("shared_secret"),
+                    encrypt=body.get("encrypt", True),
+                )
+                self._send_json_response({"success": True, "envelope": env.to_dict()})
+            elif path in ("/api/envelope/open", "/api/envelopes/open"):
+                from .crypto_envelope import EnvelopeSecurityManager
+                em = getattr(self.ui_server, "envelope_mgr", None)
+                if em is None:
+                    em = EnvelopeSecurityManager(agent_id=body.get("agent_id", "ui-agent"))
+                    self.ui_server.envelope_mgr = em
+                try:
+                    res = em.open_envelope(body.get("envelope"), shared_secret=body.get("shared_secret"))
+                    self._send_json_response({"success": True, "opened": res})
+                except Exception as e:
+                    self._send_error_json(str(e), status_code=400)
+            elif path in ("/api/federation/route", "/api/federation/broadcast"):
+                from .federation_gateway import FederationGateway
+                gw = getattr(self.ui_server, "federation_gateway", None)
+                if gw is None:
+                    gw = FederationGateway(bridge_id="bridge-ui-node")
+                    self.ui_server.federation_gateway = gw
+                res = gw.route_outbound(
+                    topic=body.get("topic", "*"),
+                    payload=body.get("payload", {}),
+                    max_hops=_num(body.get("max_hops", body.get("ttl_hops", 3)), int, 3, "max_hops"),
+                )
+                self._send_json_response({"success": True, "result": res})
+            elif path == "/api/federation/peers":
+                from .federation_gateway import FederationGateway
+                gw = getattr(self.ui_server, "federation_gateway", None)
+                if gw is None:
+                    gw = FederationGateway(bridge_id="bridge-ui-node")
+                    self.ui_server.federation_gateway = gw
+                peer_id = body.get("peer_id") or body.get("bridge_id", "")
+                topics = body.get("topics") or body.get("federated_topics")
+                peer = gw.register_peer(
+                    peer_id=peer_id,
+                    endpoint_url=body.get("endpoint_url", ""),
+                    federated_topics=topics,
+                )
+                self._send_json_response({"success": True, "peer": peer.to_dict()})
+            elif path == "/api/events/publish":
+                event_type = body.get("type", "custom_event")
+                data = body.get("data", {})
+                published = self.ui_server.publish_event(event_type, data)
+                self._send_json_response({"status": "published", "event": published})
+            elif path in ("/api/agents/message", "/api/agents/handoff", "/api/agents/dispatch"):
+                from .agent_introspector import post_bus_message
+                sender = str(body.get("sender") or body.get("from") or "operator").strip()
+                recipient = str(body.get("recipient") or body.get("to") or "all-agents").strip()
+                subject = str(body.get("subject") or body.get("title") or "Cross-Agent Handoff").strip()
+                msg_body = str(body.get("body") or body.get("content") or body.get("message") or "").strip()
+                if not msg_body:
+                    self._send_error_json("Message 'body' or 'content' is required", status_code=400)
+                    return
+                rec = post_bus_message(
+                    sender=sender,
+                    recipient=recipient,
+                    subject=subject,
+                    body=msg_body,
+                    channel=str(body.get("channel") or "zoth-bridge-bus"),
+                    artifacts=body.get("artifacts") if isinstance(body.get("artifacts"), list) else [],
+                    dispatch_muse_exec=bool(body.get("dispatch_muse_exec", False)),
+                    workspace=str(body.get("workspace") or os.path.expanduser("~/NullAITech")),
+                )
+                self.ui_server.publish_event("agent_bus_message", rec)
+                self._send_json_response({"status": "ok", "message": rec})
+            elif path == "/api/agents/sync":
+                from .agent_introspector import sync_shared_markdown_bulletin, get_live_agent_mesh_snapshot
+                sync_shared_markdown_bulletin()
+                snap = get_live_agent_mesh_snapshot()
+                self.ui_server.publish_event("agent_mesh_synced", snap["summary"])
+                self._send_json_response({"status": "ok", "snapshot": snap})
+            elif path in ("/api/agents/authorize", "/api/agents/gatekeep"):
+                from .agent_introspector import authorize_tool_execution
+                tool_name = str(body.get("tool_name") or body.get("tool") or "").strip()
+                if not tool_name:
+                    self._send_error_json("'tool_name' is required", status_code=400)
+                    return
+                res = authorize_tool_execution(
+                    tool_name=tool_name,
+                    pid=_num(body.get("pid") or 0, int, 0, "pid"),
+                    workspace=str(body.get("workspace") or ""),
+                    args_text=str(body.get("args_text") or body.get("args") or ""),
+                )
+                self.ui_server.publish_event(
+                    "agent_tool_authorized" if res.get("authorized") else "agent_tool_denied",
+                    res,
+                )
+                self._send_json_response(res, status_code=200 if res.get("authorized") else 403)
+            elif path == "/api/agents/release":
+                from .agent_introspector import release_tool_lease
+                lease_id = str(body.get("lease_id") or "").strip()
+                res = release_tool_lease(lease_id=lease_id, exit_code=_num(body.get("exit_code") or 0, int, 0, "exit_code"))
+                self.ui_server.publish_event("agent_tool_released", res)
+                self._send_json_response(res)
+            elif path == "/api/agents/policy":
+                from .agent_introspector import set_tool_policy
+                tool_name = str(body.get("tool_name") or body.get("tool") or "").strip()
+                if not tool_name:
+                    self._send_error_json("'tool_name' is required", status_code=400)
+                    return
+                enabled = body.get("enabled")
+                req_bridge = body.get("require_bridge")
+                updated = set_tool_policy(
+                    tool_name=tool_name,
+                    enabled=bool(enabled) if enabled is not None else None,
+                    require_bridge=bool(req_bridge) if req_bridge is not None else None,
+                )
+                self.ui_server.publish_event("gatekeeper_policy_updated", updated)
+                self._send_json_response({"status": "ok", "policy": updated})
+            else:
+                self._send_error_json(f"Unknown POST endpoint: {path}", status_code=404)
+        except _BadInput as e:
+            self._send_error_json(str(e), status_code=400)
+            return
 
     # -----------------------------------------------------------------------
     # Endpoint Handlers
@@ -939,7 +1077,7 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
         """Acquire a project lock."""
         project_id = str(body.get("project_id", "")).strip()
         agent_id = str(body.get("agent_id", "")).strip()
-        ttl_seconds = float(body.get("ttl_seconds", 600.0))
+        ttl_seconds = _num(body.get("ttl_seconds", 600.0), float, 600.0, "ttl_seconds")
         metadata = body.get("metadata", {})
 
         if not project_id or not agent_id:
@@ -974,7 +1112,7 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
         project_id = str(body.get("project_id", "")).strip()
         from_agent = str(body.get("from_agent", "")).strip()
         to_agent = str(body.get("to_agent", "")).strip()
-        ttl_seconds = float(body.get("ttl_seconds", 600.0)) if "ttl_seconds" in body else None
+        ttl_seconds = _num(body.get("ttl_seconds"), float, None, "ttl_seconds") if "ttl_seconds" in body else None
 
         if not project_id or not from_agent or not to_agent:
             self._send_error_json("Fields 'project_id', 'from_agent', and 'to_agent' are required", status_code=400)
@@ -993,8 +1131,8 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
         proponent = body.get("proponent", "agent-proponent-alpha")
         skeptic = body.get("skeptic", "agent-skeptic-beta")
         arbitrator = body.get("arbitrator", "agent-arbitrator-gamma")
-        rounds = max(1, min(int(body.get("rounds", 2)), 5))
-        threshold = float(body.get("threshold", 0.75))
+        rounds = max(1, min(_num(body.get("rounds", 2), int, 2, "rounds"), 5))
+        threshold = _num(body.get("threshold", 0.75), float, 0.75, "threshold")
 
         session_id = f"cs-{uuid.uuid4().hex[:8]}"
 
@@ -1033,8 +1171,8 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
     def _handle_post_heartbeat_ping(self, body: Dict[str, Any]) -> None:
         """Record an incoming agent heartbeat pulse."""
         agent_id = str(body.get("agent_id", "")).strip()
-        interval = float(body.get("interval", 30.0))
-        timeout = float(body.get("timeout")) if "timeout" in body else None
+        interval = _num(body.get("interval", 30.0), float, 30.0, "interval")
+        timeout = _num(body.get("timeout"), float, None, "timeout") if "timeout" in body else None
         metadata = body.get("metadata", {})
 
         if not agent_id:
@@ -1054,7 +1192,7 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
     def _handle_post_heartbeat_arm(self, body: Dict[str, Any]) -> None:
         """Arm or reconfigure dead-man switch timer for an agent."""
         agent_id = str(body.get("agent_id", "agent-orchestrator-01")).strip()
-        timer_seconds = float(body.get("timer_seconds", 60.0))
+        timer_seconds = _num(body.get("timer_seconds", 60.0), float, 60.0, "timer_seconds")
         alert_channel = body.get("alert_channel", "signal-primary")
 
         pulse = self.ui_server.state.record_pulse(
@@ -1078,25 +1216,35 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
         if path == "/" or path == "":
             path = "/index.html"
 
-        # Check static_dir on filesystem
+        # Check static_dir on filesystem (traversal-safe: _safe_rel drops
+        # '..'/absolute/drive segments, resolve() enforces containment).
         static_dir = self.ui_server.static_dir
         if static_dir and static_dir.exists():
-            clean_rel = path.lstrip("/")
-            file_path = static_dir / clean_rel
-            if file_path.is_file():
-                content_type, _ = mimetypes.guess_type(str(file_path))
-                content_type = content_type or "application/octet-stream"
+            clean_rel = _safe_rel(path)
+            if clean_rel:
                 try:
-                    data = file_path.read_bytes()
-                    self.send_response(HTTPStatus.OK)
-                    self._set_cors_headers()
-                    self.send_header("Content-Type", f"{content_type}; charset=utf-8" if "text" in content_type or "html" in content_type else content_type)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
-                    return
-                except Exception as e:
-                    logger.error("Error reading static file %s: %s", file_path, e)
+                    base = static_dir.resolve()
+                    file_path = (base / clean_rel).resolve()
+                except (OSError, RuntimeError):
+                    file_path = None
+                if (
+                    file_path is not None
+                    and str(file_path).startswith(str(base) + "/")
+                    and file_path.is_file()
+                ):
+                    content_type, _ = mimetypes.guess_type(str(file_path))
+                    content_type = content_type or "application/octet-stream"
+                    try:
+                        data = file_path.read_bytes()
+                        self.send_response(HTTPStatus.OK)
+                        self._set_cors_headers()
+                        self.send_header("Content-Type", f"{content_type}; charset=utf-8" if "text" in content_type or "html" in content_type else content_type)
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    except Exception as e:
+                        logger.error("Error reading static file %s: %s", file_path, e)
 
         # Fallback to Embedded HTML Studio
         if path == "/index.html":

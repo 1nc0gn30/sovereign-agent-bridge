@@ -513,23 +513,86 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
 
 
+_CLI_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+_CLI_MAX_BODY = 1_048_576
+
+
+def _cli_is_trusted_host(value) -> bool:
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _CLI_TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _CLI_TRUSTED_HOSTS
+
+
+def _cli_is_local_origin(origin) -> bool:
+    if not origin:
+        return True
+    try:
+        u = urllib.parse.urlparse(origin)
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (u.hostname or "") in _CLI_TRUSTED_HOSTS
+
+
+def _cli_cors_origin(handler) -> str:
+    origin = handler.headers.get("Origin")
+    return origin if origin and _cli_is_local_origin(origin) else "http://127.0.0.1"
+
+
+def _cli_safe_rel(raw: str) -> str:
+    rel = urllib.parse.unquote(str(raw or "")).replace("\\", "/").lstrip("/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or ":" in (parts[0] if parts else ""):
+        return ""
+    return "/".join(parts)
+
+
 class BridgeStudioHTTPHandler(SimpleHTTPRequestHandler):
     """Serves static files and REST API endpoints for Sovereign Bridge."""
+
+    server_version = "SovereignBridge"
 
     def __init__(self, *args, public_dir: Optional[Path] = None, **kwargs):
         self.public_dir = public_dir or (Path(__file__).parent.parent.parent / "public")
         super().__init__(*args, **kwargs)
 
+    def _deny_non_loopback_host(self) -> bool:
+        if not _cli_is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
     def do_OPTIONS(self):
         """Handle CORS preflight requests."""
+        if self._deny_non_loopback_host():
+            return
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cli_cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
 
     def do_GET(self):
         """Route GET API requests or serve static assets."""
+        if self._deny_non_loopback_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -569,9 +632,18 @@ class BridgeStudioHTTPHandler(SimpleHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(FALLBACK_INDEX_HTML.encode("utf-8"))
         else:
-            # Try serving static file from public_dir
-            static_file = self.public_dir / path.lstrip("/")
-            if static_file.exists() and static_file.is_file():
+            # Try serving static file from public_dir (traversal-safe).
+            clean_rel = _cli_safe_rel(path)
+            static_file = None
+            if clean_rel:
+                try:
+                    base = self.public_dir.resolve()
+                    candidate = (base / clean_rel).resolve()
+                    if str(candidate).startswith(str(base) + "/") and candidate.is_file():
+                        static_file = candidate
+                except (OSError, RuntimeError):
+                    static_file = None
+            if static_file is not None:
                 self.send_response(200)
                 content_type = "text/plain"
                 if static_file.suffix == ".html":
@@ -583,6 +655,7 @@ class BridgeStudioHTTPHandler(SimpleHTTPRequestHandler):
                 elif static_file.suffix == ".json":
                     content_type = "application/json"
                 self.send_header("Content-Type", content_type)
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 with open(static_file, "rb") as f:
                     self.wfile.write(f.read())
@@ -591,15 +664,41 @@ class BridgeStudioHTTPHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         """Route POST API requests."""
+        if self._deny_non_loopback_host():
+            return
+        if not _cli_is_local_origin(self.headers.get("Origin")):
+            body = b'{"error": "cross-origin request blocked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        length = int(self.headers.get("Content-Length", 0))
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length < 0:
+            length = 0
+        if length > _CLI_MAX_BODY:
+            self._send_json({"error": "Request body too large"}, status=413)
+            return
         body = self.rfile.read(length) if length > 0 else b"{}"
 
         try:
             payload = json.loads(body.decode("utf-8"))
+            parse_ok = True
         except Exception:
             payload = {}
+            parse_ok = False
+        if not parse_ok and body.strip() not in (b"", b"{}"):
+            self._send_json({"error": "Malformed JSON body"}, status=400)
+            return
+        if not isinstance(payload, dict):
+            self._send_json({"error": "JSON body must be an object"}, status=400)
+            return
 
         srv = MCPServer()
 
@@ -637,7 +736,10 @@ class BridgeStudioHTTPHandler(SimpleHTTPRequestHandler):
         raw = json.dumps(data, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Origin", _cli_cors_origin(self))
+        self.send_header("Vary", "Origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
