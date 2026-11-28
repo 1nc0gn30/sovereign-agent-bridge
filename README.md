@@ -123,6 +123,22 @@ Exposed MCP tools: `bridge_send`, `bridge_broadcast`, `bridge_list_channels`, `b
 
 ---
 
+## SimpleX Sender Authorization (P0)
+
+The SimpleX dispatcher (`bin/zoth_simplex_dispatcher.py`, live HTTP bridge
+`127.0.0.1:8767`) auto-accepts contact requests so pairing stays frictionless.
+Every inbound chat command — `$ shell`, `/cmd`, `@agy/@azoth/...` routing —
+is therefore gated on an owner allowlist and **refused by default**:
+
+```bash
+# /etc or unit override — comma-separated SimpleX display names:
+SIMPLEX_ALLOWED_CONTACTS=neal
+```
+
+Unlisted senders receive a `🔒 [Unauthorized]` notice and nothing executes.
+The `:8767` bridge additionally enforces loopback `Host` allowlisting,
+trusted-origin CORS echo, and a 256 KiB JSON body cap.
+
 ## Verification & Testing
 
 ```bash

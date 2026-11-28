@@ -27,10 +27,12 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import websockets
 
@@ -54,6 +56,61 @@ SIMPLEX_HTTP_PORT = int(os.getenv("SIMPLEX_HTTP_PORT", "8767"))
 SIMPLEX_WS_URL = f"ws://127.0.0.1:{SIMPLEX_PORT}"
 SIMPLEX_DB_PREFIX = str(SIMPLEX_DIR / "zoth_agent")
 HEARTBEAT_ENABLED = os.getenv("SIMPLEX_HEARTBEAT", "0") == "1"
+
+# HTTP bridge hardening (loopback-only; the :8767 API exposes private chat
+# history, so a wildcard CORS origin or missing Host check is a P1).
+SIMPLEX_MAX_BODY = 256 * 1024
+_SIMPLEX_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _is_trusted_simplex_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        hostname = host[1:].split("]")[0].lower()
+        return hostname in _SIMPLEX_TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    hostname = host.split(":")[0].strip().lower()
+    return hostname in _SIMPLEX_TRUSTED_HOSTS
+
+
+def _is_local_simplex_origin(origin) -> bool:
+    """Browser Origin check. No Origin header = non-browser client (allowed).
+    Otherwise only local pages may drive the bridge (CSRF protection)."""
+    if not origin:
+        return True
+    try:
+        u = urllib.parse.urlparse(origin)
+    except ValueError:
+        return False
+    return u.scheme in ("http", "https") and (u.hostname or "") in _SIMPLEX_TRUSTED_HOSTS
+
+
+def _simplex_cors_origin(handler) -> str:
+    origin = handler.headers.get("Origin")
+    return origin if origin and _is_local_simplex_origin(origin) else "http://127.0.0.1"
+
+
+def _allowed_simplex_senders() -> Set[str]:
+    """Owner-allowlisted SimpleX display names (case-insensitive, '@' stripped)."""
+    raw = os.getenv("SIMPLEX_ALLOWED_CONTACTS", "")
+    return {s.strip().lstrip("@").lower() for s in raw.split(",") if s.strip()}
+
+
+def is_authorized_simplex_sender(name: str) -> bool:
+    """Secure default: every inbound chat command is refused unless the sender
+    is listed in SIMPLEX_ALLOWED_CONTACTS. Fail closed (unknown -> False)."""
+    if not isinstance(name, str) or not name.strip():
+        return False
+    return name.strip().lstrip("@").lower() in _allowed_simplex_senders()
 
 LOG_FILE = LOG_DIR / "simplex_bridge.log"
 logging.basicConfig(
@@ -331,6 +388,150 @@ def execute_agent_prompt(
 
 
 # ---------------------------------------------------------------------------
+# Loopback HTTP Bridge (:8767) — module level so tests can drive it on an
+# ephemeral port without touching the live unit. No X-Frame-Options on
+# purpose (cannot express an allowlist); frame-ancestors CSP is the policy.
+# ---------------------------------------------------------------------------
+
+class SimpleXHTTPHandler(BaseHTTPRequestHandler):
+    """Hardened local HTTP handler: loopback Host gate, trusted-origin CORS
+    echo, capped JSON bodies, neutral banner."""
+
+    server_version = "SimplexBridge"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    @property
+    def _bridge(self):
+        return self.server.bridge_ref
+
+    def _deny_non_loopback_host(self) -> bool:
+        if not _is_trusted_simplex_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def _send_json(self, code: int, payload: Dict[str, Any]):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", _simplex_cors_origin(self))
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; frame-ancestors 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; object-src 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self):
+        """Return (body_dict, None) or (None, (status, payload))."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length < 0:
+            length = 0
+        if length > SIMPLEX_MAX_BODY:
+            return None, (413, {"error": "Request body too large"})
+        try:
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
+            body = json.loads(raw.strip() or "{}")
+        except (UnicodeDecodeError, ValueError):
+            return None, (400, {"error": "Malformed JSON body"})
+        if not isinstance(body, dict):
+            return None, (400, {"error": "JSON body must be an object"})
+        return body, None
+
+    def do_OPTIONS(self):
+        if self._deny_non_loopback_host():
+            return
+        self._send_json(200, {"ok": True})
+
+    def do_GET(self):
+        if self._deny_non_loopback_host():
+            return
+        path = urllib.parse.urlparse(self.path).path
+        invite_file = SIMPLEX_DIR / "invite_url.txt"
+        invite_url = invite_file.read_text().strip() if invite_file.exists() else ""
+        if path in ("/health", "/api/health", "/api/simplex/status"):
+            self._send_json(200, {
+                "status": "ok",
+                "service": "zoth-simplex-bridge",
+                "ws_url": SIMPLEX_WS_URL,
+                "ws_connected": self._bridge.ws is not None,
+                "contacts": sorted(list(self._bridge.connected_contacts)),
+                "invite_url": invite_url,
+                "qr_path": str(SIMPLEX_DIR / "simplex_invite_qr.png"),
+                "heartbeat_enabled": HEARTBEAT_ENABLED,
+            })
+        elif path.startswith("/api/simplex/invite"):
+            self._send_json(200, {
+                "status": "ok",
+                "invite_url": invite_url,
+                "qr_path": str(SIMPLEX_DIR / "simplex_invite_qr.png"),
+            })
+        elif path.startswith("/api/simplex/messages"):
+            self._send_json(200, {
+                "status": "ok",
+                "contacts": sorted(list(self._bridge.connected_contacts)),
+                "messages": self._bridge.message_history[-50:],
+            })
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if self._deny_non_loopback_host():
+            return
+        if not _is_local_simplex_origin(self.headers.get("Origin")):
+            body = b'{"error": "cross-origin request blocked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        path = urllib.parse.urlparse(self.path).path
+        if path in ("/api/simplex/send", "/api/send"):
+            body, err = self._read_json_body()
+            if err is not None:
+                status, payload = err
+                self._send_json(status, payload)
+                return
+            try:
+                text = str(body.get("text") or body.get("message") or "").strip()
+                recipient = str(body.get("recipient") or "").strip().lstrip("@")
+                if not recipient:
+                    contacts = sorted(list(self._bridge.connected_contacts))
+                    recipient = contacts[0] if contacts else "1nc0gn30"
+                if not text:
+                    self._send_json(400, {"error": "Message text is required"})
+                    return
+                self._bridge.send_msg_sync(recipient, text)
+                self._send_json(200, {
+                    "status": "DELIVERED",
+                    "channel": "simplex",
+                    "recipient": f"@{recipient}",
+                    "length": len(text),
+                })
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+
+# ---------------------------------------------------------------------------
 # SimpleX Chat Daemon & Client Manager
 # ---------------------------------------------------------------------------
 
@@ -363,86 +564,12 @@ class SimpleXBridge:
 
     def _start_http_api(self):
         """Start lightweight local HTTP REST bridge on 127.0.0.1:8767 for ZothOS & Sovereign Bridge."""
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        bridge_ref = self
-
-        class SimpleXHTTPHandler(BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def _send_json(self, code: int, payload: Dict[str, Any]):
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_OPTIONS(self):
-                self._send_json(200, {"ok": True})
-
-            def do_GET(self):
-                invite_file = SIMPLEX_DIR / "invite_url.txt"
-                invite_url = invite_file.read_text().strip() if invite_file.exists() else ""
-                if self.path in ("/health", "/api/health", "/api/simplex/status"):
-                    self._send_json(200, {
-                        "status": "ok",
-                        "service": "zoth-simplex-bridge",
-                        "ws_url": SIMPLEX_WS_URL,
-                        "ws_connected": bridge_ref.ws is not None,
-                        "contacts": sorted(list(bridge_ref.connected_contacts)),
-                        "invite_url": invite_url,
-                        "qr_path": str(SIMPLEX_DIR / "simplex_invite_qr.png"),
-                        "heartbeat_enabled": HEARTBEAT_ENABLED,
-                    })
-                elif self.path.startswith("/api/simplex/invite"):
-                    self._send_json(200, {
-                        "status": "ok",
-                        "invite_url": invite_url,
-                        "qr_path": str(SIMPLEX_DIR / "simplex_invite_qr.png"),
-                    })
-                elif self.path.startswith("/api/simplex/messages"):
-                    self._send_json(200, {
-                        "status": "ok",
-                        "contacts": sorted(list(bridge_ref.connected_contacts)),
-                        "messages": bridge_ref.message_history[-50:],
-                    })
-                else:
-                    self._send_json(404, {"error": "Not found"})
-
-            def do_POST(self):
-                if self.path in ("/api/simplex/send", "/api/send"):
-                    try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-                        body = json.loads(raw)
-                        text = str(body.get("text") or body.get("message") or "").strip()
-                        recipient = str(body.get("recipient") or "").strip().lstrip("@")
-                        if not recipient:
-                            contacts = sorted(list(bridge_ref.connected_contacts))
-                            recipient = contacts[0] if contacts else "1nc0gn30"
-                        if not text:
-                            self._send_json(400, {"error": "Message text is required"})
-                            return
-                        bridge_ref.send_msg_sync(recipient, text)
-                        self._send_json(200, {
-                            "status": "DELIVERED",
-                            "channel": "simplex",
-                            "recipient": f"@{recipient}",
-                            "length": len(text),
-                        })
-                    except Exception as e:
-                        self._send_json(500, {"error": str(e)})
-                else:
-                    self._send_json(404, {"error": "Not found"})
+        from http.server import ThreadingHTTPServer
 
         def _serve():
             try:
                 httpd = ThreadingHTTPServer(("127.0.0.1", SIMPLEX_HTTP_PORT), SimpleXHTTPHandler)
+                httpd.bridge_ref = self
                 logger.info("SimpleX HTTP Bridge listening on http://127.0.0.1:%d", SIMPLEX_HTTP_PORT)
                 httpd.serve_forever()
             except Exception as e:
@@ -786,6 +913,16 @@ class SimpleXBridge:
     async def _dispatch_command(self, contact_id: str, prompt: str):
         """Parse command and execute without blocking event loop."""
         global HEARTBEAT_ENABLED
+        # P0 gate: only owner-allowlisted contacts may issue commands. Anyone
+        # else (auto-accepted strangers included) gets a refusal, never shell.
+        if not is_authorized_simplex_sender(contact_id):
+            logger.warning("Refused command from unauthorized sender: %s", contact_id)
+            await self.send_msg(contact_id, (
+                "🔒 [Unauthorized] This bridge only accepts commands from contacts listed in "
+                "SIMPLEX_ALLOWED_CONTACTS on the host. Ask the owner to allowlist your "
+                "SimpleX display name, then try again."
+            ))
+            return
         p_lower = prompt.lower().strip()
 
         # Telemetry Commands
@@ -953,6 +1090,11 @@ class SimpleXBridge:
 
 def main():
     logger.info("Initializing Zoth Sovereign SimpleX Chat Dispatcher...")
+    if not _allowed_simplex_senders():
+        logger.warning(
+            "SIMPLEX_ALLOWED_CONTACTS is empty: ALL inbound chat commands will be "
+            "refused until the owner sets it (e.g. SIMPLEX_ALLOWED_CONTACTS=1nc0gn30)."
+        )
     bridge = SimpleXBridge()
     try:
         asyncio.run(bridge.start())
