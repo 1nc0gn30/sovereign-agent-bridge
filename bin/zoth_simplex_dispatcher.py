@@ -408,12 +408,8 @@ class SimpleXHTTPHandler(BaseHTTPRequestHandler):
 
     def _deny_non_loopback_host(self) -> bool:
         if not _is_trusted_simplex_host(self.headers.get("Host", "")):
-            body = b'{"error": "Forbidden: non-loopback Host header"}'
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            # Fleet headers on the 403 too (nosniff/CSP via _send_json).
+            self._send_json(403, {"error": "Forbidden: non-loopback Host header"})
             return True
         return False
 
@@ -495,12 +491,7 @@ class SimpleXHTTPHandler(BaseHTTPRequestHandler):
         if self._deny_non_loopback_host():
             return
         if not _is_local_simplex_origin(self.headers.get("Origin")):
-            body = b'{"error": "cross-origin request blocked"}'
-            self.send_response(403)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json(403, {"error": "cross-origin request blocked"})
             return
         path = urllib.parse.urlparse(self.path).path
         if path in ("/api/simplex/send", "/api/send"):
@@ -518,6 +509,9 @@ class SimpleXHTTPHandler(BaseHTTPRequestHandler):
                 if not text:
                     self._send_json(400, {"error": "Message text is required"})
                     return
+                if len(text) > 3500:
+                    self._send_json(400, {"error": "Message text too long"})
+                    return
                 self._bridge.send_msg_sync(recipient, text)
                 self._send_json(200, {
                     "status": "DELIVERED",
@@ -525,8 +519,9 @@ class SimpleXHTTPHandler(BaseHTTPRequestHandler):
                     "recipient": f"@{recipient}",
                     "length": len(text),
                 })
-            except Exception as e:
-                self._send_json(500, {"error": str(e)})
+            except Exception:
+                logger.exception("SimpleX send failed")
+                self._send_json(500, {"error": "Send failed"})
         else:
             self._send_json(404, {"error": "Not found"})
 

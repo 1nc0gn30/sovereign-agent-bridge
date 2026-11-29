@@ -163,6 +163,41 @@ class TestSimplexLiveGuards(unittest.TestCase):
         status, _, _ = _raw("GET", "/nope")
         self.assertEqual(status, 404)
 
+    def test_403s_carry_fleet_headers(self):
+        _, headers, _ = _raw("GET", "/health", host="evil.example")
+        self.assertIn("nosniff", headers.get("X-Content-Type-Options", ""))
+        self.assertIn("frame-ancestors", headers.get("Content-Security-Policy", ""))
+        _, headers, _ = _raw("POST", "/api/simplex/send", origin="https://evil.example",
+                             body=json.dumps({"text": "hi"}))
+        self.assertIn("nosniff", headers.get("X-Content-Type-Options", ""))
+
+    def test_overlong_text_400(self):
+        status, _, _ = _raw("POST", "/api/send",
+                            body=json.dumps({"text": "x" * 3501}))
+        self.assertEqual(status, 400)
+
+    def test_send_failure_generic_500(self):
+        real_send = self.stub.send_msg_sync
+
+        def boom(recipient, text):
+            raise RuntimeError("simplex socket exploded")
+
+        self.stub.send_msg_sync = boom
+        try:
+            status, _, payload = _raw("POST", "/api/send",
+                                      body=json.dumps({"text": "ping"}))
+        finally:
+            self.stub.send_msg_sync = real_send
+        self.assertEqual(status, 500)
+        data = json.loads(payload.decode())
+        self.assertEqual(data, {"error": "Send failed"})
+
+    def test_no_exception_text_in_handler_payloads(self):
+        src = open(BIN_PATH, encoding="utf-8").read()
+        handler = src.split("class SimpleXHTTPHandler")[1].split(
+            "# ---", 1)[0]
+        self.assertNotIn("str(e)", handler)
+
 
 class TestDispatchGate(unittest.TestCase):
     def _bridge(self):
