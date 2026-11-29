@@ -15,6 +15,7 @@ Bridges Signal Messenger on your phone (+15550000000) with:
 from __future__ import annotations
 
 import glob
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
@@ -33,6 +34,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 # Base paths & logging
 PHONE_NUMBER = os.environ.get("SIGNAL_ACCOUNT", "+15550000000")
+# P0 (audit #149): only these Signal senders may trigger shell execution.
+# Defaults to the account itself; extend via SIGNAL_ALLOWED_SENDERS=+15550000000,+15551112222.
+SIGNAL_ALLOWED_SENDERS = frozenset(
+    s.strip()
+    for s in os.environ.get("SIGNAL_ALLOWED_SENDERS", PHONE_NUMBER).split(",")
+    if s.strip()
+)
 SOCKET_PATH = os.environ.get("SIGNAL_SOCKET_PATH", "/tmp/signal-cli.sock")
 HOME_DIR = Path.home()
 WORKSPACE_DIR = HOME_DIR
@@ -548,7 +556,7 @@ def extract_media_attachments(text: str) -> List[str]:
 # Command Parsing & Dispatcher Loop
 # ---------------------------------------------------------------------------
 
-def handle_incoming_text(text: str, client: SignalRpcClient) -> None:
+def handle_incoming_text(text: str, client: SignalRpcClient, sender: Optional[str] = None) -> None:
     """Process incoming Signal message with immediate ACK (< 100ms) and dispatch."""
     global VOICE_MODE_ENABLED, ACTIVE_VOICE, HEARTBEAT_ENABLED
     clean = text.strip()
@@ -595,8 +603,16 @@ def handle_incoming_text(text: str, client: SignalRpcClient) -> None:
     client.send_message(PHONE_NUMBER, ack_text)
 
     # 2. EXECUTE REQUEST
-    # Case A: Shell Command Execution
+    # Case A: Shell Command Execution (owner-allowlisted senders only)
     if is_shell_cmd:
+        if sender not in SIGNAL_ALLOWED_SENDERS:
+            logger.warning("Blocked shell command from non-allowlisted sender: %s", sender)
+            client.send_message(
+                PHONE_NUMBER,
+                "⛔ Unauthorized sender. Shell execution is restricted to "
+                "allowlisted numbers (SIGNAL_ALLOWED_SENDERS).",
+            )
+            return
         reply = execute_shell_command(cmd_to_run)
         client.send_message(PHONE_NUMBER, reply)
         return
@@ -831,6 +847,120 @@ def run_heartbeat_loop(client: SignalRpcClient) -> None:
 # Main Daemon Lifecycle
 # ---------------------------------------------------------------------------
 
+class SignalBridgeHTTPHandler(BaseHTTPRequestHandler):
+    """Local loopback Signal HTTP API (extracted module-level for testing).
+
+    The live daemon binds this on 127.0.0.1:SIGNAL_HTTP_PORT; tests drive it
+    on ephemeral ports with a fake rpc_client. Fleet baseline: loopback-only
+    CORS (never `*` — this API can SEND Signal messages), nosniff +
+    frame-ancestors, 64 KiB body cap with drain-then-413.
+    """
+
+    rpc_client = None
+    MAX_BODY_BYTES = 65536
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def end_headers(self):
+        # No X-Frame-Options: would blank the :3000 studio embed.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "frame-ancestors 'self' http://127.0.0.1:* http://localhost:*",
+        )
+        super().end_headers()
+
+    def _send_loopback_cors(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin.startswith(("http://127.0.0.1", "http://localhost")):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+    def _send_json(self, code: int, payload: Dict[str, Any]):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_loopback_cors()
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> Tuple[bool, Any]:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            return False, {"error": "Bad Content-Length"}
+        if length <= 0:
+            return True, {}
+        if length > self.MAX_BODY_BYTES:
+            return False, {"error": "Body too large"}
+        try:
+            raw = self.rfile.read(length).decode("utf-8")
+            return True, json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False, {"error": "Malformed JSON"}
+
+    def do_OPTIONS(self):
+        self._send_json(200, {"ok": True})
+
+    def _route_path(self) -> str:
+        return urllib.parse.urlparse(self.path).path
+
+    def do_GET(self):
+        if self._route_path() in ("/health", "/api/health", "/api/signal/status"):
+            self._send_json(200, {
+                "status": "ok",
+                "service": "zoth-signal-bridge",
+                "account": PHONE_NUMBER,
+                "socket_path": SOCKET_PATH,
+                "socket_active": os.path.exists(SOCKET_PATH),
+                "heartbeat_enabled": HEARTBEAT_ENABLED,
+                "voice_mode": VOICE_MODE_ENABLED,
+            })
+        elif self._route_path().startswith("/api/signal/messages"):
+            self._send_json(200, {
+                "status": "ok",
+                "account": PHONE_NUMBER,
+                "messages": SIGNAL_MESSAGE_HISTORY[-50:],
+            })
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+    def do_POST(self):
+        if self._route_path() in ("/api/signal/send", "/api/send"):
+            ok_body, body = self._read_json_body()
+            if not ok_body:
+                code = 413 if body.get("error") == "Body too large" else 400
+                self._send_json(code, body)
+                return
+            try:
+                text = str(body.get("text") or body.get("message") or "").strip()
+                recipient = str(body.get("recipient") or PHONE_NUMBER).strip()
+                if not text:
+                    self._send_json(400, {"error": "Message text is required"})
+                    return
+                if len(text) > 3500:
+                    self._send_json(400, {"error": "Message text too long"})
+                    return
+                client = type(self).rpc_client
+                delivered = client.send_message(recipient, text) if client else False
+                self._send_json(200 if delivered else 502, {
+                    "status": "DELIVERED" if delivered else "FAILED",
+                    "channel": "signal",
+                    "recipient": recipient,
+                    "length": len(text),
+                })
+            except Exception:
+                logger.exception("Signal send failed")
+                self._send_json(500, {"error": "Send failed"})
+        else:
+            self._send_json(404, {"error": "Not found"})
+
+
 def run_daemon() -> None:
     """Main supervisor loop for signal-cli daemon and event listener."""
     logger.info("Starting Zoth Sovereign Signal Dispatcher for %s...", PHONE_NUMBER)
@@ -878,71 +1008,9 @@ def run_daemon() -> None:
 
     # Start local HTTP API on 127.0.0.1:8768 for ZothOS & Sovereign Agent Bridge
     def start_signal_http_api():
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-        class SignalHTTPHandler(BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
-                pass
-
-            def _send_json(self, code: int, payload: Dict[str, Any]):
-                body = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_OPTIONS(self):
-                self._send_json(200, {"ok": True})
-
-            def do_GET(self):
-                if self.path in ("/health", "/api/health", "/api/signal/status"):
-                    self._send_json(200, {
-                        "status": "ok",
-                        "service": "zoth-signal-bridge",
-                        "account": PHONE_NUMBER,
-                        "socket_path": SOCKET_PATH,
-                        "socket_active": os.path.exists(SOCKET_PATH),
-                        "heartbeat_enabled": HEARTBEAT_ENABLED,
-                        "voice_mode": VOICE_MODE_ENABLED,
-                    })
-                elif self.path.startswith("/api/signal/messages"):
-                    self._send_json(200, {
-                        "status": "ok",
-                        "account": PHONE_NUMBER,
-                        "messages": SIGNAL_MESSAGE_HISTORY[-50:],
-                    })
-                else:
-                    self._send_json(404, {"error": "Not found"})
-
-            def do_POST(self):
-                if self.path in ("/api/signal/send", "/api/send"):
-                    try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
-                        body = json.loads(raw)
-                        text = str(body.get("text") or body.get("message") or "").strip()
-                        recipient = str(body.get("recipient") or PHONE_NUMBER).strip()
-                        if not text:
-                            self._send_json(400, {"error": "Message text is required"})
-                            return
-                        ok = rpc_client.send_message(recipient, text)
-                        self._send_json(200 if ok else 502, {
-                            "status": "DELIVERED" if ok else "FAILED",
-                            "channel": "signal",
-                            "recipient": recipient,
-                            "length": len(text),
-                        })
-                    except Exception as e:
-                        self._send_json(500, {"error": str(e)})
-                else:
-                    self._send_json(404, {"error": "Not found"})
-
+        SignalBridgeHTTPHandler.rpc_client = rpc_client
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", SIGNAL_HTTP_PORT), SignalHTTPHandler)
+            httpd = ThreadingHTTPServer(("127.0.0.1", SIGNAL_HTTP_PORT), SignalBridgeHTTPHandler)
             logger.info("Signal HTTP Bridge listening on http://127.0.0.1:%d", SIGNAL_HTTP_PORT)
             httpd.serve_forever()
         except Exception as e:
@@ -1002,9 +1070,14 @@ def run_daemon() -> None:
                                 ).start()
                             elif data_msg.get("message"):
                                 msg_text = data_msg.get("message")
+                                sender = (
+                                    envelope.get("sourceNumber")
+                                    or envelope.get("source")
+                                    or envelope.get("sourceUuid")
+                                )
                                 threading.Thread(
                                     target=handle_incoming_text,
-                                    args=(msg_text, rpc_client),
+                                    args=(msg_text, rpc_client, sender),
                                     daemon=True,
                                 ).start()
 
@@ -1024,7 +1097,7 @@ def run_daemon() -> None:
                                 msg_text = sent_msg.get("message")
                                 threading.Thread(
                                     target=handle_incoming_text,
-                                    args=(msg_text, rpc_client),
+                                    args=(msg_text, rpc_client, PHONE_NUMBER),
                                     daemon=True,
                                 ).start()
 
