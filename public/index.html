@@ -784,6 +784,7 @@
                 <input type="checkbox" id="bus-exec-muse"> Also spawn headless <code>muse exec</code> worker
               </label>
               <button class="btn btn-filled" style="margin-left:auto;" onclick="postAgentBusHandoff()">Send to Agent Bus</button>
+              <button id="copyHandoffLinkBtn" class="btn" type="button" aria-label="Copy shareable handoff link" style="margin-left:8px">⧉ Copy handoff link</button>
             </div>
           </div>
         </div>
@@ -1553,9 +1554,77 @@
       fetchSwarmTelemetry();
     }
 
+    // Shareable handoff links (?to=&subject=&body=). Prefill only — never
+    // auto-sends to the bus; the operator reviews, then presses Send.
+    function applyHandoffFromURL() {
+      if (window.__handoffConsumed) return false;
+      window.__handoffConsumed = true;
+      let params;
+      try { params = new URLSearchParams(window.location.search || ''); } catch (e) { return false; }
+      if (!params || [...params.keys()].length === 0) return false;
+      let applied = false;
+      if (params.has('to')) {
+        const want = String(params.get('to') || '').trim().slice(0, 80).toLowerCase();
+        const sel = document.getElementById('bus-recipient');
+        if (sel && want) {
+          const hit = Array.from(sel.options).find(o => String(o.value || '').toLowerCase() === want || String(o.text || '').toLowerCase().indexOf(want) !== -1);
+          if (hit) { sel.value = hit.value; applied = true; }
+        }
+      }
+      if (params.has('subject')) {
+        document.getElementById('bus-subject').value = String(params.get('subject') || '').slice(0, 200);
+        applied = true;
+      }
+      if (params.has('body')) {
+        document.getElementById('bus-body').value = String(params.get('body') || '').slice(0, 2000);
+        applied = true;
+      }
+      return applied;
+    }
+    function buildHandoffLink() {
+      const params = new URLSearchParams();
+      const to = document.getElementById('bus-recipient').value || '';
+      if (to) params.set('to', String(to).slice(0, 80));
+      const subj = document.getElementById('bus-subject').value || '';
+      if (subj) params.set('subject', subj.slice(0, 200));
+      const body = document.getElementById('bus-body').value || '';
+      if (body) params.set('body', body.slice(0, 2000));
+      return window.location.origin + window.location.pathname + '?' + params.toString();
+    }
+    function copyHandoffLink(btn) {
+      const link = buildHandoffLink();
+      const done = () => {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.textContent = '✓ Handoff link copied';
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(link).then(done).catch(() => fallbackCopyHandoffLink(link, done));
+      } else {
+        fallbackCopyHandoffLink(link, done);
+      }
+    }
+    function fallbackCopyHandoffLink(link, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = link;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'absolute';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (e) { /* clipboard unavailable; link still built */ }
+      if (done) done();
+    }
     window.addEventListener('DOMContentLoaded', () => {
       setupSSE();
       refreshDashboard();
+      applyHandoffFromURL();
+      const cb = document.getElementById('copyHandoffLinkBtn');
+      if (cb) cb.addEventListener('click', () => copyHandoffLink(cb));
       setInterval(() => { refreshStats(); fetchLiveAgentMesh(); fetchSwarmTelemetry(); }, 5000);
     });
   </script>
