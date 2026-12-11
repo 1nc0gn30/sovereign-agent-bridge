@@ -639,7 +639,7 @@ class BridgeStudioHTTPHandler(SimpleHTTPRequestHandler):
                 try:
                     base = self.public_dir.resolve()
                     candidate = (base / clean_rel).resolve()
-                    if str(candidate).startswith(str(base) + "/") and candidate.is_file():
+                    if str(candidate).startswith(str(base) + os.sep) and candidate.is_file():
                         static_file = candidate
                 except (OSError, RuntimeError):
                     static_file = None

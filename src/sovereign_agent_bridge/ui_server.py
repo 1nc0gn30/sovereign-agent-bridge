@@ -1229,7 +1229,7 @@ class BridgeRequestHandler(SimpleHTTPRequestHandler):
                     file_path = None
                 if (
                     file_path is not None
-                    and str(file_path).startswith(str(base) + "/")
+                    and str(file_path).startswith(str(base) + os.sep)
                     and file_path.is_file()
                 ):
                     content_type, _ = mimetypes.guess_type(str(file_path))

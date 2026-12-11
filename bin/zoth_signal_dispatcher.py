@@ -244,11 +244,13 @@ def execute_shell_command(cmd_str: str, cwd: Optional[Path] = None, timeout: int
     start_t = time.time()
 
     try:
+        shell_exec = "/bin/bash" if os.name != "nt" and os.path.exists("/bin/bash") else None
+        run_cwd = str(work_dir) if Path(work_dir).exists() else None
         proc = subprocess.run(
             cmd_str,
             shell=True,
-            executable="/bin/bash",
-            cwd=str(work_dir),
+            executable=shell_exec,
+            cwd=run_cwd,
             capture_output=True,
             text=True,
             timeout=timeout,
