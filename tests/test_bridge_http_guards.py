@@ -70,6 +70,7 @@ class TestUiServerHelpers(unittest.TestCase):
 
 class LiveGuardMixin:
     PORT = None
+    HEALTH_PATH = "/health"
     server = None
     thread = None
 
@@ -77,7 +78,7 @@ class LiveGuardMixin:
         return _raw(self.PORT, *a, **k)
 
     def test_evil_host_403(self):
-        status, _, _ = self.req("GET", "/health", host="evil.example")
+        status, _, _ = self.req("GET", self.HEALTH_PATH, host="evil.example")
         self.assertEqual(status, 403)
 
     def test_evil_origin_post_403(self):
@@ -93,7 +94,7 @@ class LiveGuardMixin:
             status, _, _ = self.req("POST", "/api/send", body='{"content": "' + "x" * 1_100_000 + '"}')
         except (BrokenPipeError, ConnectionResetError, http.client.HTTPException, OSError):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-            conn.request("GET", "/health", headers={"Host": "127.0.0.1"})
+            conn.request("GET", self.HEALTH_PATH, headers={"Host": "127.0.0.1"})
             self.assertEqual(conn.getresponse().status, 200)
             conn.close()
             return
@@ -169,10 +170,13 @@ class TestUiServerLiveGuards(LiveGuardMixin, unittest.TestCase):
 
 
 class TestCliFallbackLiveGuards(LiveGuardMixin, unittest.TestCase):
+    HEALTH_PATH = "/api/health"
+
     @classmethod
     def setUpClass(cls):
-        tmp = Path(os.environ.get("TMPDIR", "/tmp")) / "sab_fallback_public"
-        tmp.mkdir(exist_ok=True)
+        import tempfile as _tf
+        tmp = Path(_tf.gettempdir()) / "sab_fallback_public"
+        tmp.mkdir(parents=True, exist_ok=True)
         (tmp / "ok.txt").write_text("fallback-ok")
         factory = lambda *a, **k: BridgeStudioHTTPHandler(*a, public_dir=tmp, **k)
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), factory)
@@ -183,6 +187,7 @@ class TestCliFallbackLiveGuards(LiveGuardMixin, unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
+        cls.httpd.server_close()
 
     def test_static_ok_and_traversal_blocked(self):
         status, _, payload = self.req("GET", "/ok.txt")
